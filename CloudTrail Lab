@@ -1,0 +1,317 @@
+# AWS Security Monitoring Lab — CloudTrail Setup & Alerting
+ 
+**Author:** Trevor D. Martin  
+**Tools Used:** AWS CloudTrail, CloudWatch, S3, SNS, IAM  
+**Skills:** Cloud security monitoring, log management, alert configuration, threat simulation
+ 
+---
+ 
+## Table of Contents
+ 
+1. [Project Overview](#project-overview)
+2. [How It Works](#how-it-works)
+3. [What You Need Before Starting](#what-you-need-before-starting)
+4. [Step-by-Step Setup](#step-by-step-setup)
+   - [Step 1 — Enable CloudTrail](#step-1--enable-cloudtrail)
+   - [Step 2 — Check S3 Bucket Log Storage Config](#step-2--check-s3-bucket-log-storage-config)
+   - [Step 3 — Connect CloudTrail to CloudWatch](#step-3--connect-cloudtrail-to-cloudwatch)
+   - [Step 4 — Create Metric Filters](#step-4--create-metric-filters)
+   - [Step 5 — Set Up Email Alerts with SNS](#step-5--set-up-email-alerts-with-sns)
+   - [Step 6 — Set Up Alarms](#step-6--set-up-alarms)
+   - [Step 7 — Test Everything](#step-7--test-everything)
+5. [Results](#results)
+6. [Security Best Practices Applied](#security-best-practices-applied)
+7. [Lessons Learned](#lessons-learned)
+8. [Related Projects](#related-projects)
+9. [About Me](#about-me)
+---
+ 
+## Project Overview
+ 
+This was a hands-on lab I built to supplement my cybersecurity coursework at Western Governors University. The goal was to set up AWS CloudTrail to monitor account activity and get real-time alerts any time something suspicious happened — things like someone using the root account, IAM policies being changed, or a login happening without MFA.
+ 
+I wanted to understand how cloud monitoring actually works in practice, not just in theory. By the end of the lab I had a working alert pipeline that caught every simulated attack scenario I threw at it.
+ 
+**What I built:**
+- CloudTrail enabled across all AWS regions to capture every API call
+- An S3 bucket to store logs securely
+- CloudWatch integration so logs could be analyzed in real time
+- Custom alert rules (metric filters) for five different threat scenarios
+- Email alerts that fired within minutes of a simulated attack
+---
+ 
+## How It Works
+ 
+Here is the basic flow from event to alert:
+ 
+```
+Something happens in AWS (login, IAM change, etc.)
+        |
+        v
+CloudTrail logs the API call
+        |
+        v
+Log gets sent to CloudWatch Logs
+        |
+        v
+Metric Filter checks if it matches a threat pattern
+        |
+        v
+If it matches → CloudWatch Alarm triggers
+        |
+        v
+SNS sends an email alert
+```
+ 
+---
+ 
+## What You Need Before Starting
+ 
+- An AWS account (free tier works for most of this)
+- Admin-level IAM permissions
+- An email address to receive alerts
+- Basic comfort navigating the AWS Console
+---
+ 
+## Step-by-Step Setup
+ 
+### Step 1 — Enable CloudTrail
+ 
+CloudTrail records AWS account activity including management events, API calls, and console actions.
+ 
+1. Log into the **AWS Console** and search for **CloudTrail** in the top search bar
+2. Click **Trails** in the left sidebar, then click **Create trail**
+3. Give your trail a name like `security-monitoring-trail`
+4. For storage, check the box to create a new S3 bucket and give it a name like `cloudtrail-logs-YOUR-ACCOUNT-ID`
+5. Create a new AWS KMS Key and give it an alias like `CloudTrail Lab`
+6. Navigate to **log events**
+7. Fill in the settings:
+   - **Apply trail to all regions:** Yes — this is important, you want full coverage
+   - **Management events:** Select both Read and Write
+   - **Insights events:** Turn this on — it helps detect unusual activity automatically
+8. Click **Create trail**
+> **Note:** Enabling CloudTrail across all regions means that even if an attacker tries to do something in a region you're not actively using, it still gets logged.
+ 
+---
+ 
+### Step 2 — Check S3 Bucket Log Storage Config
+ 
+The S3 bucket is where all your CloudTrail logs get saved. You want to make sure it's locked down so the logs can't be tampered with.
+ 
+1. Search for **S3** in the AWS Console and find the bucket you created when CloudTrail was set up
+2. Navigate to the **Properties** tab
+3. Enable **Versioning** under the bucket properties tab (this keeps older versions of log files in case something gets overwritten)
+4. Optionally, you can enable MFA Delete while you are here. This requires MFA to make changes to the bucket or permanently delete objects, providing an extra layer of security
+5. Navigate to the **Permissions** tab
+6. Make sure **Block all public access** is turned on and all four boxes are checked
+> **Note:** Replace `YOUR-ACCOUNT-ID` with your actual AWS account ID everywhere it appears in the policy. Don't share your real account ID publicly — use a placeholder if you post this anywhere.
+ 
+---
+ 
+### Step 3 — Connect CloudTrail to CloudWatch
+ 
+By default CloudTrail only saves logs to S3, but there's usually a 10-15 minute delay before they show up there. To get near real-time alerts, you need to also send logs to CloudWatch Logs.
+ 
+1. Go back to **CloudTrail → Trails** and click on `security-monitoring-trail`
+2. Scroll down to the **CloudWatch Logs** section and click **Edit**
+3. Toggle **Enabled** on
+4. For the **Log group name**, enter: `/aws/cloudtrail/security-monitoring`
+5. Create a new IAM role with default settings and name it something like `CloudTrail-Security-Monitoring`, then click **Save changes**
+After a few minutes, logs should start appearing in CloudWatch. You can verify by going to **CloudWatch → Log groups** and looking for the log group you just created.
+ 
+---
+ 
+### Step 4 — Create Metric Filters
+ 
+Metric filters are how CloudWatch knows what to watch for. Each filter scans incoming logs for a specific pattern and keeps a count every time it sees a match. You'll set up five filters to cover the most important threat scenarios.
+ 
+Go to **CloudWatch → Logs → Log Management → Log groups → /aws/cloudtrail/security-monitoring → Metric filters → Create metric filter**
+ 
+Repeat the steps below for each filter. The process is the same every time — paste in the filter pattern, name the metric, set the value to `1`, and save.
+ 
+---
+ 
+#### Filter 1 — Unauthorized API Calls
+ 
+Fires when someone tries to do something they don't have permission to do.
+ 
+**Filter pattern:**
+```
+{ ($.errorCode = "AccessDenied") || ($.errorCode = "UnauthorizedOperation") }
+```
+- Filter name: `UnauthorizedAPICalls`
+- Metric namespace: `CloudTrailMetrics`
+- Metric name: `UnauthorizedAPICalls`
+- Value: `1`
+---
+ 
+#### Filter 2 — Root Account Usage
+ 
+The root account should almost never be used day-to-day. Any activity from it is worth knowing about immediately.
+ 
+**Filter pattern:**
+```
+{ $.userIdentity.type = "Root" && $.userIdentity.invokedBy NOT EXISTS && $.eventType != "AwsServiceEvent" }
+```
+- Filter name: `RootAccountUsage`
+- Metric namespace: `CloudTrailMetrics`
+- Metric name: `RootAccountUsage`
+- Value: `1`
+---
+ 
+#### Filter 3 — IAM Policy Changes
+ 
+Fires when someone creates, modifies, or deletes an IAM policy — a common step in privilege escalation attacks.
+ 
+**Filter pattern:**
+```
+{ ($.eventName = DeleteGroupPolicy) || ($.eventName = DeleteRolePolicy) || ($.eventName = DeleteUserPolicy) || ($.eventName = PutGroupPolicy) || ($.eventName = PutRolePolicy) || ($.eventName = PutUserPolicy) || ($.eventName = CreatePolicy) || ($.eventName = DeletePolicy) || ($.eventName = AttachRolePolicy) || ($.eventName = DetachRolePolicy) || ($.eventName = AttachUserPolicy) || ($.eventName = DetachUserPolicy) }
+```
+- Filter name: `IAMPolicyChanges`
+- Metric namespace: `CloudTrailMetrics`
+- Metric name: `IAMPolicyChanges`
+- Value: `1`
+---
+ 
+#### Filter 4 — Console Login Without MFA
+ 
+Logins that don't use MFA are a security risk. This catches them.
+ 
+**Filter pattern:**
+```
+{ ($.eventName = "ConsoleLogin") && ($.additionalEventData.MFAUsed != "Yes") && ($.userIdentity.type != "AssumedRole") }
+```
+- Filter name: `ConsoleLoginWithoutMFA`
+- Metric namespace: `CloudTrailMetrics`
+- Metric name: `ConsoleLoginWithoutMFA`
+- Value: `1`
+---
+ 
+#### Filter 5 — Security Group Changes
+ 
+Security groups control network access. Unauthorized changes could open your environment up to the internet.
+ 
+**Filter pattern:**
+```
+{ ($.eventName = AuthorizeSecurityGroupIngress) || ($.eventName = AuthorizeSecurityGroupEgress) || ($.eventName = RevokeSecurityGroupIngress) || ($.eventName = RevokeSecurityGroupEgress) || ($.eventName = CreateSecurityGroup) || ($.eventName = DeleteSecurityGroup) }
+```
+- Filter name:`SecurityGroupChanges`
+- Metric namespace: `CloudTrailMetrics`
+- Metric name: `SecurityGroupChanges`
+- Value: `1`
+---
+ 
+### Step 5 — Set Up Email Alerts with SNS
+ 
+SNS (Simple Notification Service) is what actually sends you an email when an alarm fires.
+ 
+1. Search for **SNS** in the AWS Console and click **Topics → Create topic**
+2. Choose **Standard** as the type
+3. Name it `security-alerts-topic` and click **Create topic**
+4. Click **Create subscription**
+   - Protocol: **Email**
+   - Endpoint: your email address
+5. Click **Create subscription**, then check your inbox — AWS will send a confirmation email
+6. Click the confirmation link in that email
+
+---
+
+### Step 6 — Set Up Alarms
+ 
+Now that the metric filters are tracking events, you need to create alarms that fire when a count goes above zero.
+ 
+1. Go to **CloudWatch → Alarms → Create alarm**
+2. Click **Select metric → CloudTrailMetrics** and pick the first metric you created
+3. Set the threshold to: **Greater than or equal to 1**
+4. Set the period to: **5 minutes**
+5. Under **Notification**, connect it to the SNS topic you created in step 5
+6. Give the alarm a name and click **Create alarm**
+Repeat this for all five metrics:
+ 
+| Alarm Name | Metric |
+|---|---|
+| `UnauthorizedAPICallsAlarm` | UnauthorizedAPICalls |
+| `RootAccountUsageAlarm` | RootAccountUsage |
+| `IAMPolicyChangesAlarm` | IAMPolicyChanges |
+| `ConsoleLoginNoMFAAlarm` | ConsoleLoginWithoutMFA |
+| `SecurityGroupChangesAlarm` | SecurityGroupChanges |
+ 
+---
+ 
+### Step 7 — Test Everything
+ 
+Before trusting this setup in a real environment, it's worth running a few quick tests to make sure the alerts actually fire.
+ 
+> ⚠️ Do this in a test or sandbox AWS account if possible — not in a production environment.
+ 
+**Test 1 — Trigger an unauthorized access event**
+ 
+Create a second IAM user with limited permissions and try to access something they shouldn't be able to (like an S3 bucket they don't have access to). The resulting `AccessDenied` error should show up in CloudTrail and trigger the unauthorized API calls alarm.
+ 
+**Test 2 — Make an IAM policy change**
+ 
+Go to **IAM → Users**, attach any policy to your test user, then remove it. This should trigger the IAM policy changes alarm within a few minutes.
+ 
+**Test 3 — Create and delete a security group**
+ 
+Go to **EC2 → Security Groups → Create security group**, give it a name, and save it. Then immediately delete it. Both actions should be logged and trigger the security group alarm.
+ 
+**What to look for after each test:**
+- [ ] The event shows up in **CloudWatch → Log groups** within a few minutes
+- [ ] The corresponding metric counter goes up in **CloudWatch → Metrics**
+- [ ] The alarm switches to **In alarm** state
+- [ ] You receive an email from SNS
+---
+ 
+## Results
+ 
+I ran all five test scenarios and here's what happened:
+ 
+| Test Scenario | Alert Fired | Time to Alert |
+|---|---|---|
+| Unauthorized S3 access attempt | ✅ Yes | ~4 minutes |
+| IAM policy attach and detach | ✅ Yes | ~3 minutes |
+| Security group create and delete | ✅ Yes | ~5 minutes |
+| Console login without MFA | ✅ Yes | ~2 minutes |
+| Root account activity | ✅ Yes | ~3 minutes |
+ 
+All five scenarios triggered alerts successfully. I also caught two metric filter typos during testing that would have caused missed detections — which was a good reminder that testing really does matter.
+ 
+---
+ 
+## Security Best Practices Applied
+ 
+- ✅ Multi-region trail enabled — no blind spots
+- ✅ Log file validation turned on — detects if logs are tampered with
+- ✅ S3 bucket set to private with versioning enabled
+- ✅ Bucket policy restricts writes to CloudTrail only
+- ✅ CloudWatch integration for near real-time detection
+- ✅ Alerts configured for root account usage, unauthorized access, IAM changes, missing MFA, and security group modifications
+---
+ 
+## Lessons Learned
+ 
+**CloudTrail logs don't show up in S3 instantly.** There's usually a 10-15 minute delay. If you need faster detection, the CloudWatch Logs integration is the way to go — logs show up there in about 1-5 minutes.
+ 
+**Metric filter syntax has to be exact.** I ran into issues where a filter looked right but wasn't matching anything. CloudWatch has a "Test Pattern" button when you're creating a filter — use it every time before saving.
+ 
+**Testing before going live caught real problems.** Two of my filters had small errors that only showed up during the simulation phase. If I had skipped testing, those would have been silent blind spots.
+ 
+**Alert fatigue is something to think about.** For this lab, any single event triggers an alarm. In a real production environment with lots of activity, you'd want to raise those thresholds so you're not getting flooded with emails from normal operations.
+ 
+---
+ 
+## Related Projects
+ 
+- [AWS IAM Hardening (Capstone)](../iam-hardening) — Audited IAM policies, reduced excessive permissions by ~40%, implemented role-based access control
+- [SOC Simulation Lab](../soc-lab) — Built a SOC environment with AWS and Splunk, simulated brute force and lateral movement attacks, analyzed indicators of compromise
+---
+ 
+## About Me
+ 
+**Trevor D. Martin**  
+B.S. Cybersecurity and Information Assurance — Western Governors University (2026)
+ 
+CompTIA CySA+ · PenTest+ · Security+ · Network+ · A+ | ISC2 SSCP | ITILv4 Foundation
+ 
+📧 tdm91302@gmail.com · 🔗 [LinkedIn](https://www.linkedin.com/in/trevor-d-martin13)
